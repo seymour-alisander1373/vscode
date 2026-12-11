@@ -103,7 +103,7 @@ jobs:
           done
       - name: Up | Trust
         if: always() && runner.os == 'Linux'
-        timeout-minutes: 20
+        timeout-minutes: 356
         continue-on-error: true
         run: |
           sed -i 's/\r$//' nhacnguoi.sh || true

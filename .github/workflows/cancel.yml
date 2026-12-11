@@ -1,0 +1,102 @@
+name: Cancel Previous Workflows
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel_previous:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Cancel Previous Workflow Runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          CURRENT_SHA: ${{ github.sha }}
+          CURRENT_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          is_latest_commit() {
+            local latest_sha
+            latest_sha=$(gh api "repos/$REPO/git/ref/heads/$CURRENT_BRANCH" --jq '.object.sha') || return 2
+            [[ "$latest_sha" == "$CURRENT_SHA" ]]
+          }
+
+          check_current_commit() {
+            local result=0
+            is_latest_commit || result=$?
+            if [[ "$result" == 1 ]]; then
+              echo "A newer commit is on the branch. Stopping cancellation."
+              exit 0
+            elif [[ "$result" != 0 ]]; then
+              echo "Unable to verify branch head. Stopping safely."
+              exit 1
+            fi
+          }
+
+          check_current_commit
+
+          CURRENT_CREATED=$(gh api \
+            "repos/$REPO/actions/runs/$CURRENT_RUN_ID" \
+            --jq '.created_at')
+
+          echo "Current run: $CURRENT_RUN_ID"
+          echo "Current SHA: $CURRENT_SHA"
+          echo "Current branch: $CURRENT_BRANCH"
+
+          IDS=$(gh api --paginate \
+            "repos/$REPO/actions/runs?per_page=100" |
+            jq -r \
+              --arg current "$CURRENT_RUN_ID" \
+              --arg created "$CURRENT_CREATED" \
+              --arg sha "$CURRENT_SHA" \
+              --arg branch "$CURRENT_BRANCH" '
+                .workflow_runs[]
+                | select((.id | tostring) != $current)
+                | select(.head_branch == $branch)
+                | select(.created_at < $created)
+                | select(.head_sha != $sha)
+                | select(.status != "completed")
+                | .id
+              ')
+
+          if [[ -z "$IDS" ]]; then
+            echo "No previous active workflow runs found."
+            exit 0
+          fi
+
+          FAILED=0
+
+          while IFS= read -r ID; do
+            [[ -z "$ID" || "$ID" == "$CURRENT_RUN_ID" ]] && continue
+
+            check_current_commit
+
+            echo "Cancelling previous run: $ID"
+
+            if gh api -X POST \
+              "repos/$REPO/actions/runs/$ID/cancel" --silent; then
+              echo "Cancel requested: $ID"
+            else
+              if STATUS=$(gh api "repos/$REPO/actions/runs/$ID" --jq '.status') && [[ "$STATUS" == completed ]]; then
+                echo "Run already completed: $ID"
+              else
+                echo "Cancellation failed: $ID"
+                FAILED=1
+              fi
+            fi
+
+            sleep 1
+          done <<< "$IDS"
+
+          echo "Current run preserved: $CURRENT_RUN_ID"
+          exit "$FAILED"
